@@ -1,0 +1,52 @@
+# Prepara esta PC para que DAEJAE entre por SSH (solo dentro de la red de casa).
+# Uso, en PowerShell:   irm richards-groove.github.io/ssh | iex
+# Que hace: instala OpenSSH de Microsoft (winget), abre el puerto 22 SOLO para la red de casa
+# y pone la llave PUBLICA de DAEJAE. Ninguna clave privada pasa por aca.
+# Repo: https://github.com/RichardS-Groove/ssh   Version 1.0.0
+
+& {
+  $ErrorActionPreference = 'Stop'
+  $llave  = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICwkCw/K5vmpv4XYr3ze+/DWeGHZizNA2BtnKxkO9GeK DAEJAE'
+  $redes  = @('192.168.1.0/24', '192.168.110.0/24')
+  $enlace = 'https://richards-groove.github.io/ssh/'
+
+  $esAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  if (-not $esAdmin) {
+    Write-Host 'Hace falta permiso de administrador: acepta la ventana que aparece.' -ForegroundColor Yellow
+    Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-NoExit','-Command',"irm $enlace | iex"
+    return
+  }
+
+  Write-Host '1/4  Instalando OpenSSH...' -ForegroundColor Cyan
+  if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+      Write-Host 'Esta PC no tiene winget. Instala "App Installer" desde la Microsoft Store y volve a correr la linea.' -ForegroundColor Red
+      return
+    }
+    winget install --id Microsoft.OpenSSH.Preview -e --accept-source-agreements --accept-package-agreements
+    if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+      Write-Host 'No se pudo instalar OpenSSH. Mandale a Claude lo que salio arriba.' -ForegroundColor Red
+      return
+    }
+  } else { Write-Host '     Ya estaba instalado.' }
+
+  Write-Host '2/4  Prendiendo el servicio...' -ForegroundColor Cyan
+  Set-Service sshd -StartupType Automatic
+  Start-Service sshd
+
+  Write-Host '3/4  Abriendo el puerto 22 solo para la red de casa...' -ForegroundColor Cyan
+  Remove-NetFirewallRule -Name Casa-SSH-22 -ErrorAction SilentlyContinue
+  New-NetFirewallRule -Name Casa-SSH-22 -DisplayName 'SSH casa' -Direction Inbound -Protocol TCP -LocalPort 22 -RemoteAddress $redes -Action Allow | Out-Null
+
+  Write-Host '4/4  Poniendo la llave de DAEJAE...' -ForegroundColor Cyan
+  $archivo = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
+  $actual = @()
+  if (Test-Path $archivo) { $actual = @(Get-Content $archivo) }
+  if ($actual -notcontains $llave) { Add-Content -Path $archivo -Value $llave -Encoding ascii }
+  icacls $archivo /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null
+
+  $ips = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '192.168.*' }).IPAddress -join ', '
+  Write-Host ''
+  Write-Host 'Listo. Pasale esto a Claude:' -ForegroundColor Green
+  Write-Host "  NOMBRE: $env:COMPUTERNAME   USUARIO: $env:USERNAME   IP: $ips"
+}
