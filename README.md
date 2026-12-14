@@ -52,13 +52,13 @@ Primero pegá esta línea y después la de arriba:
 | **1. Instala OpenSSH** | Primero usa el que trae Windows. Si no se puede, baja el zip oficial de Microsoft (el proyecto `PowerShell/Win32-OpenSSH`, en GitHub). `winget` queda como último intento, y no hace falta. |
 | **2. Prende el servicio** | Deja el servicio `sshd` en arranque automático y lo inicia. |
 | **3. Abre el firewall** | Abre el puerto 22 **solo para la red de casa**. Apaga la regla de Windows que lo deja abierto para todos. |
-| **4. Pone la llave** | Agrega la llave **pública** autorizada en `administrators_authorized_keys`, con los permisos correctos. |
+| **4. Pone las llaves** | Agrega las llaves **públicas** autorizadas (DAEJAE y SERVER, desde la versión 1.2.0) en `administrators_authorized_keys`, con los permisos correctos. |
 
 Al final muestra un resumen con el **nombre de la PC**, el **usuario** y la **IP**. Si la PC no está en la red de casa, avisa.
 
 ## Se puede correr varias veces
 
-Sí. Si algo ya estaba hecho, lo deja como está: no duplica el servicio, ni las reglas, ni la llave. Sirve para repetir si algo falló a la mitad.
+Sí. Si algo ya estaba hecho, lo deja como está: no duplica el servicio, ni las reglas, ni las llaves. Volver a correrlo en una PC vieja le suma las llaves nuevas. Sirve para repetir si algo falló a la mitad.
 
 ## Seguridad
 

@@ -1,15 +1,18 @@
-# Prepara esta PC para que DAEJAE entre por SSH (solo dentro de la red de casa).
+# Prepara esta PC para que DAEJAE y SERVER entren por SSH (solo dentro de la red de casa).
 # Uso, en PowerShell:   irm https://richards-groove.github.io/ssh | iex
 # Que hace: instala OpenSSH Server (con Windows; si no se puede, baja el de Microsoft/GitHub),
-# abre el puerto 22 SOLO para la red de casa y pone la llave PUBLICA de DAEJAE. Ninguna clave privada pasa por aca.
+# abre el puerto 22 SOLO para la red de casa y pone las llaves PUBLICAS de DAEJAE y SERVER. Ninguna clave privada pasa por aca.
 # No depende de winget. Sirve en Windows 10/11 y Windows Server (x64, x86, ARM64).
 # Todo el texto es ASCII a proposito (con irm|iex los acentos se rompen en PowerShell 5.1).
-# Repo: https://github.com/RichardS-Groove/ssh   Version 1.1.0
+# Repo: https://github.com/RichardS-Groove/ssh   Version 1.2.0
 
 & {
   $ErrorActionPreference = 'Stop'
   $ProgressPreference = 'SilentlyContinue'
-  $llave  = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICwkCw/K5vmpv4XYr3ze+/DWeGHZizNA2BtnKxkO9GeK DAEJAE'
+  $llaves = @(
+    'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICwkCw/K5vmpv4XYr3ze+/DWeGHZizNA2BtnKxkO9GeK DAEJAE',
+    'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGnygpRkLulqBr87RkLvmt7fJUZ+BqYGOIMx3Ip+VSI2 SERVER'
+  )
   $redes  = @('192.168.1.0/24', '192.168.110.0/24')
   $enlace = 'https://richards-groove.github.io/ssh/'
 
@@ -209,17 +212,20 @@
     }
 
     # --- 4/4 ---
-    Write-Host '4/4  Poniendo la llave de DAEJAE...' -ForegroundColor Cyan
+    Write-Host '4/4  Poniendo las llaves de DAEJAE y SERVER...' -ForegroundColor Cyan
     $carpetaSsh = Join-Path $env:ProgramData 'ssh'
     if (-not (Test-Path $carpetaSsh)) { New-Item -ItemType Directory -Path $carpetaSsh -Force | Out-Null }
     $archivo = Join-Path $carpetaSsh 'administrators_authorized_keys'
     $texto = ''
     if (Test-Path $archivo) { $texto = [IO.File]::ReadAllText($archivo) }
     $lineas = @($texto -split "`r?`n" | ForEach-Object { $_.Trim() })
-    if ($lineas -notcontains $llave) {
-      $salto = ''
-      if (($texto.Length -gt 0) -and (-not $texto.EndsWith("`n"))) { $salto = "`r`n" }
-      [IO.File]::AppendAllText($archivo, ($salto + $llave + "`r`n"), [Text.Encoding]::ASCII)
+    foreach ($llave in $llaves) {
+      if ($lineas -notcontains $llave) {
+        $salto = ''
+        if (($texto.Length -gt 0) -and (-not $texto.EndsWith("`n"))) { $salto = "`r`n" }
+        [IO.File]::AppendAllText($archivo, ($salto + $llave + "`r`n"), [Text.Encoding]::ASCII)
+        $texto = [IO.File]::ReadAllText($archivo)
+      }
     }
     & icacls.exe $archivo /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null
     if ($LASTEXITCODE -ne 0) { Fallar 'No pude dejar los permisos del archivo de la llave.' }
@@ -229,10 +235,10 @@
     if (Test-Path $config) {
       $cfg = @(Get-Content $config)
       if (@($cfg -match 'administrators_authorized_keys').Count -eq 0) {
-        Write-Host '     Aviso: sshd_config no usa administrators_authorized_keys; si DAEJAE no entra, avisale a Claude.' -ForegroundColor Yellow
+        Write-Host '     Aviso: sshd_config no usa administrators_authorized_keys; si DAEJAE o SERVER no entran, avisale a Claude.' -ForegroundColor Yellow
       }
       if (@($cfg -match '^\s*PubkeyAuthentication\s+no').Count -gt 0) {
-        Write-Host '     Aviso: sshd_config tiene PubkeyAuthentication en "no"; si DAEJAE no entra, avisale a Claude.' -ForegroundColor Yellow
+        Write-Host '     Aviso: sshd_config tiene PubkeyAuthentication en "no"; si DAEJAE o SERVER no entran, avisale a Claude.' -ForegroundColor Yellow
       }
     }
 
@@ -248,7 +254,7 @@
     Write-Host 'Listo. Pasale esto a Claude:' -ForegroundColor Green
     Write-Host ('  NOMBRE: ' + $env:COMPUTERNAME + '   USUARIO: ' + $env:USERNAME + '   IP: ' + ($ips -join ', '))
     if (@($ips | Where-Object { $_ -match '^192\.168\.(1|110)\.' }).Count -eq 0) {
-      Write-Host 'OJO: esta PC no esta en la red de casa (192.168.1.x o 192.168.110.x): desde afuera DAEJAE no va a poder entrar.' -ForegroundColor Yellow
+      Write-Host 'OJO: esta PC no esta en la red de casa (192.168.1.x o 192.168.110.x): desde afuera DAEJAE y SERVER no van a poder entrar.' -ForegroundColor Yellow
     }
   } catch {
     Write-Host ''
