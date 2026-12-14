@@ -1,52 +1,258 @@
 # Prepara esta PC para que DAEJAE entre por SSH (solo dentro de la red de casa).
-# Uso, en PowerShell:   irm richards-groove.github.io/ssh | iex
-# Que hace: instala OpenSSH de Microsoft (winget), abre el puerto 22 SOLO para la red de casa
-# y pone la llave PUBLICA de DAEJAE. Ninguna clave privada pasa por aca.
-# Repo: https://github.com/RichardS-Groove/ssh   Version 1.0.0
+# Uso, en PowerShell:   irm https://richards-groove.github.io/ssh | iex
+# Que hace: instala OpenSSH Server (con Windows; si no se puede, baja el de Microsoft/GitHub),
+# abre el puerto 22 SOLO para la red de casa y pone la llave PUBLICA de DAEJAE. Ninguna clave privada pasa por aca.
+# No depende de winget. Sirve en Windows 10/11 y Windows Server (x64, x86, ARM64).
+# Todo el texto es ASCII a proposito (con irm|iex los acentos se rompen en PowerShell 5.1).
+# Repo: https://github.com/RichardS-Groove/ssh   Version 1.1.0
 
 & {
   $ErrorActionPreference = 'Stop'
+  $ProgressPreference = 'SilentlyContinue'
   $llave  = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICwkCw/K5vmpv4XYr3ze+/DWeGHZizNA2BtnKxkO9GeK DAEJAE'
   $redes  = @('192.168.1.0/24', '192.168.110.0/24')
   $enlace = 'https://richards-groove.github.io/ssh/'
 
+  # Windows PowerShell 5.1 viejo usa TLS 1.0/1.1 y GitHub lo rechaza.
+  try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+  # Solo para esta ventana. Si una politica lo bloquea, se sigue igual.
+  try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force } catch {}
+
+  # --- Permiso de administrador (y PowerShell de 64 bits) ---
   $esAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-  if (-not $esAdmin) {
-    Write-Host 'Hace falta permiso de administrador: acepta la ventana que aparece.' -ForegroundColor Yellow
-    Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-NoExit','-Command',"irm $enlace | iex"
+  $en32 = ([Environment]::Is64BitOperatingSystem) -and (-not [Environment]::Is64BitProcess)
+  if ((-not $esAdmin) -or $en32) {
+    if (-not $esAdmin) { Write-Host 'Hace falta permiso de administrador: acepta la ventana que aparece.' -ForegroundColor Yellow }
+    $ps = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if ($en32) { $ps = Join-Path $env:windir 'Sysnative\WindowsPowerShell\v1.0\powershell.exe' }
+    $orden = '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm ' + $enlace + ' | iex'
+    try {
+      Start-Process -FilePath $ps -Verb RunAs -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -NoExit -Command "' + $orden + '"')
+      Write-Host 'Segui en la ventana nueva (azul, de administrador).' -ForegroundColor Yellow
+    } catch {
+      Write-Host 'No se dio el permiso de administrador. Volve a correr la linea y toca "Si" en la ventana.' -ForegroundColor Red
+      Write-Host 'Si no te deja, abri PowerShell con clic derecho > "Ejecutar como administrador" y pega la linea de nuevo.' -ForegroundColor Red
+    }
     return
   }
 
-  Write-Host '1/4  Instalando OpenSSH...' -ForegroundColor Cyan
-  if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
-    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-      Write-Host 'Esta PC no tiene winget. Instala "App Installer" desde la Microsoft Store y volve a correr la linea.' -ForegroundColor Red
-      return
+  # --- Ayudas ---
+  function Fallar($mensaje) { throw $mensaje }
+
+  function Primera-Linea($texto) { ([string]$texto -split "`r?`n" | Select-Object -First 1).Trim() }
+
+  function Actualizar-Path {
+    $m = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $u = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $env:Path = (@($m, $u) | Where-Object { $_ }) -join ';'
+  }
+
+  function Agregar-PathMaquina($carpeta) {
+    $clave = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+    try {
+      $viejo = [string]$clave.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+      $ya = @($viejo.Split(';') | Where-Object { $_.TrimEnd('\') -ieq $carpeta.TrimEnd('\') })
+      if ($ya.Count -eq 0) {
+        $clave.SetValue('Path', ($viejo.TrimEnd(';') + ';' + $carpeta), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+      }
+    } finally { $clave.Close() }
+    # Truco para que Windows avise del cambio a las ventanas nuevas.
+    try { [Environment]::SetEnvironmentVariable('SSH_AVISO', '1', 'User'); [Environment]::SetEnvironmentVariable('SSH_AVISO', $null, 'User') } catch {}
+    Actualizar-Path
+  }
+
+  function Hay-Sshd { return [bool](Get-Service -Name sshd -ErrorAction SilentlyContinue) }
+
+  # Via 1: el OpenSSH que trae Windows (10 1809 en adelante, Server 2019 en adelante).
+  function Instalar-ConWindows {
+    try {
+      $cap = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
+      if (-not $cap) { Write-Host '     Este Windows no trae OpenSSH propio. Pruebo otra via.'; return $false }
+      if ($cap.State -ne 'Installed') {
+        $trabajo = Start-Job -ScriptBlock { param($nombre) Add-WindowsCapability -Online -Name $nombre -ErrorAction Stop | Out-Null } -ArgumentList $cap.Name
+        if (-not (Wait-Job $trabajo -Timeout 300)) {
+          Stop-Job $trabajo; Remove-Job $trabajo -Force
+          Write-Host '     Windows tardo demasiado. Pruebo otra via.'
+          return $false
+        }
+        try { Receive-Job $trabajo -ErrorAction Stop | Out-Null } finally { Remove-Job $trabajo -Force }
+      }
+      return (Hay-Sshd)
+    } catch {
+      Write-Host ('     Windows no pudo instalarlo (' + (Primera-Linea $_.Exception.Message) + '). Pruebo otra via.')
+      return $false
     }
-    winget install --id Microsoft.OpenSSH.Preview -e --accept-source-agreements --accept-package-agreements
-    if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
-      Write-Host 'No se pudo instalar OpenSSH. Mandale a Claude lo que salio arriba.' -ForegroundColor Red
-      return
+  }
+
+  # Via 2: el zip oficial de Microsoft (PowerShell/Win32-OpenSSH en GitHub). No usa winget ni Windows Update.
+  function Instalar-ConZip {
+    $arq = $env:PROCESSOR_ARCHITEW6432
+    if (-not $arq) { $arq = $env:PROCESSOR_ARCHITECTURE }
+    switch ($arq) {
+      'ARM64' { $nombre = 'OpenSSH-ARM64.zip' }
+      'AMD64' { $nombre = 'OpenSSH-Win64.zip' }
+      'x86'   { $nombre = 'OpenSSH-Win32.zip' }
+      default { Fallar ('No conozco este tipo de procesador: ' + $arq) }
     }
-  } else { Write-Host '     Ya estaba instalado.' }
+    $destino = Join-Path $env:ProgramFiles 'OpenSSH'
+    $temporal = Join-Path $env:TEMP ('openssh-' + [guid]::NewGuid().ToString('N'))
+    try {
+      if (-not (Test-Path (Join-Path $destino 'sshd.exe'))) {
+        New-Item -ItemType Directory -Path $temporal -Force | Out-Null
+        $zip = Join-Path $temporal $nombre
+        $url = 'https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/' + $nombre
+        try { [Net.WebRequest]::DefaultWebProxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials } catch {}
+        $bajo = $false
+        $ultimo = ''
+        for ($i = 1; ($i -le 3) -and (-not $bajo); $i++) {
+          try {
+            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+            $bajo = (Test-Path $zip) -and ((Get-Item $zip).Length -gt 1000000)
+          } catch {
+            $ultimo = Primera-Linea $_.Exception.Message
+            if ($i -lt 3) { Start-Sleep -Seconds 3 }
+          }
+        }
+        if (-not $bajo) { Fallar ('No pude bajar OpenSSH de GitHub (' + $ultimo + '). Revisa internet, el proxy o el antivirus, y volve a correr la linea.') }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $descomprimido = Join-Path $temporal 'x'
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $descomprimido)
+        $carpeta = Get-ChildItem $descomprimido -Directory | Select-Object -First 1
+        if ((-not $carpeta) -or (-not (Test-Path (Join-Path $carpeta.FullName 'sshd.exe')))) {
+          Fallar 'El zip bajo incompleto: puede que el antivirus (Defender) borro archivos. Revisa la proteccion y volve a correr la linea.'
+        }
+        if (-not (Test-Path $destino)) { New-Item -ItemType Directory -Path $destino -Force | Out-Null }
+        Copy-Item -Path (Join-Path $carpeta.FullName '*') -Destination $destino -Recurse -Force
+        try { Get-ChildItem $destino -Recurse -File | Unblock-File } catch {}
+      }
+      Agregar-PathMaquina $destino
+      if (-not (Hay-Sshd)) {
+        $instalador = Join-Path $destino 'install-sshd.ps1'
+        $bien = $false
+        try {
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $instalador | Out-Null
+        } catch {}
+        $bien = Hay-Sshd
+        if (-not $bien) {
+          # Plan B: registrar el servicio a mano (lo mismo que hace install-sshd.ps1).
+          New-Service -Name sshd -BinaryPathName ('"' + (Join-Path $destino 'sshd.exe') + '"') -DisplayName 'OpenSSH SSH Server' -StartupType Automatic | Out-Null
+          & sc.exe privs sshd 'SeAssignPrimaryTokenPrivilege/SeTcbPrivilege/SeBackupPrivilege/SeRestorePrivilege/SeImpersonatePrivilege' | Out-Null
+        }
+      }
+      # Llaves del servidor y permisos (la primera vez).
+      $datos = Join-Path $env:ProgramData 'ssh'
+      if (-not (Test-Path $datos)) { New-Item -ItemType Directory -Path $datos -Force | Out-Null }
+      if (@(Get-ChildItem $datos -Filter 'ssh_host_*_key' -ErrorAction SilentlyContinue).Count -eq 0) {
+        & (Join-Path $destino 'ssh-keygen.exe') -A | Out-Null
+        $arreglo = Join-Path $destino 'FixHostFilePermissions.ps1'
+        if (Test-Path $arreglo) { try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $arreglo -Confirm:$false | Out-Null } catch {} }
+      }
+      return (Hay-Sshd)
+    } finally {
+      if (Test-Path $temporal) { Remove-Item $temporal -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+  }
 
-  Write-Host '2/4  Prendiendo el servicio...' -ForegroundColor Cyan
-  Set-Service sshd -StartupType Automatic
-  Start-Service sshd
+  # Via 3 (ultimo intento, opcional): winget, si existe.
+  function Instalar-ConWinget {
+    try {
+      if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { return $false }
+      winget install --id Microsoft.OpenSSH.Preview -e --accept-source-agreements --accept-package-agreements | Out-Null
+      return (Hay-Sshd)
+    } catch { return $false }
+  }
 
-  Write-Host '3/4  Abriendo el puerto 22 solo para la red de casa...' -ForegroundColor Cyan
-  Remove-NetFirewallRule -Name Casa-SSH-22 -ErrorAction SilentlyContinue
-  New-NetFirewallRule -Name Casa-SSH-22 -DisplayName 'SSH casa' -Direction Inbound -Protocol TCP -LocalPort 22 -RemoteAddress $redes -Action Allow | Out-Null
+  try {
+    # --- 1/4 ---
+    Write-Host '1/4  Instalando OpenSSH...' -ForegroundColor Cyan
+    if (Hay-Sshd) {
+      Write-Host '     Ya estaba instalado.'
+    } else {
+      if (-not (Instalar-ConWindows)) {
+        try { $listo = Instalar-ConZip } catch {
+          Write-Host ('     ' + (Primera-Linea $_.Exception.Message)) -ForegroundColor Yellow
+          $listo = $false
+        }
+        if (-not $listo) { $listo = Instalar-ConWinget }
+        if (-not $listo) { Fallar 'No se pudo instalar OpenSSH por ninguna via.' }
+      }
+      Actualizar-Path
+      Write-Host '     Instalado.'
+    }
 
-  Write-Host '4/4  Poniendo la llave de DAEJAE...' -ForegroundColor Cyan
-  $archivo = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
-  $actual = @()
-  if (Test-Path $archivo) { $actual = @(Get-Content $archivo) }
-  if ($actual -notcontains $llave) { Add-Content -Path $archivo -Value $llave -Encoding ascii }
-  icacls $archivo /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null
+    # --- 2/4 ---
+    Write-Host '2/4  Prendiendo el servicio...' -ForegroundColor Cyan
+    Set-Service -Name sshd -StartupType Automatic
+    if ((Get-Service sshd).Status -ne 'Running') {
+      try { Start-Service sshd } catch { Fallar ('El servicio sshd no arranca: ' + (Primera-Linea $_.Exception.Message)) }
+    }
+    $escucha = $false
+    for ($i = 0; ($i -lt 10) -and (-not $escucha); $i++) {
+      $escucha = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $_.Port -eq 22 }).Count -gt 0
+      if (-not $escucha) { Start-Sleep -Seconds 1 }
+    }
+    if (-not $escucha) { Write-Host '     Aviso: no veo nada escuchando en el puerto 22 (puede haber otro programa usandolo).' -ForegroundColor Yellow }
 
-  $ips = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '192.168.*' }).IPAddress -join ', '
-  Write-Host ''
-  Write-Host 'Listo. Pasale esto a Claude:' -ForegroundColor Green
-  Write-Host "  NOMBRE: $env:COMPUTERNAME   USUARIO: $env:USERNAME   IP: $ips"
+    # --- 3/4 ---
+    Write-Host '3/4  Abriendo el puerto 22 solo para la red de casa...' -ForegroundColor Cyan
+    # La regla que crea Windows deja entrar a cualquiera: se apaga para que quede solo la de la red de casa.
+    try {
+      Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP', 'OpenSSH-SSHD' -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' } | Disable-NetFirewallRule
+    } catch {}
+    try {
+      Remove-NetFirewallRule -Name Casa-SSH-22 -ErrorAction SilentlyContinue
+      New-NetFirewallRule -Name Casa-SSH-22 -DisplayName 'SSH casa' -Direction Inbound -Protocol TCP -LocalPort 22 -RemoteAddress $redes -Action Allow | Out-Null
+    } catch {
+      & netsh.exe advfirewall firewall delete rule 'name=SSH casa' | Out-Null
+      & netsh.exe advfirewall firewall add rule 'name=SSH casa' dir=in action=allow protocol=TCP localport=22 ('remoteip=' + ($redes -join ',')) | Out-Null
+      if ($LASTEXITCODE -ne 0) { Fallar 'No pude abrir el puerto 22 en el firewall de Windows.' }
+    }
+
+    # --- 4/4 ---
+    Write-Host '4/4  Poniendo la llave de DAEJAE...' -ForegroundColor Cyan
+    $carpetaSsh = Join-Path $env:ProgramData 'ssh'
+    if (-not (Test-Path $carpetaSsh)) { New-Item -ItemType Directory -Path $carpetaSsh -Force | Out-Null }
+    $archivo = Join-Path $carpetaSsh 'administrators_authorized_keys'
+    $texto = ''
+    if (Test-Path $archivo) { $texto = [IO.File]::ReadAllText($archivo) }
+    $lineas = @($texto -split "`r?`n" | ForEach-Object { $_.Trim() })
+    if ($lineas -notcontains $llave) {
+      $salto = ''
+      if (($texto.Length -gt 0) -and (-not $texto.EndsWith("`n"))) { $salto = "`r`n" }
+      [IO.File]::AppendAllText($archivo, ($salto + $llave + "`r`n"), [Text.Encoding]::ASCII)
+    }
+    & icacls.exe $archivo /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fallar 'No pude dejar los permisos del archivo de la llave.' }
+
+    # Revisa que sshd_config use ese archivo para los administradores y no tenga la llave desactivada.
+    $config = Join-Path $carpetaSsh 'sshd_config'
+    if (Test-Path $config) {
+      $cfg = @(Get-Content $config)
+      if (@($cfg -match 'administrators_authorized_keys').Count -eq 0) {
+        Write-Host '     Aviso: sshd_config no usa administrators_authorized_keys; si DAEJAE no entra, avisale a Claude.' -ForegroundColor Yellow
+      }
+      if (@($cfg -match '^\s*PubkeyAuthentication\s+no').Count -gt 0) {
+        Write-Host '     Aviso: sshd_config tiene PubkeyAuthentication en "no"; si DAEJAE no entra, avisale a Claude.' -ForegroundColor Yellow
+      }
+    }
+
+    # --- Final ---
+    $ips = @()
+    foreach ($n in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+      if ($n.OperationalStatus -ne 'Up') { continue }
+      foreach ($a in $n.GetIPProperties().UnicastAddresses) {
+        if (($a.Address.AddressFamily -eq 'InterNetwork') -and $a.Address.ToString().StartsWith('192.168.')) { $ips += $a.Address.ToString() }
+      }
+    }
+    Write-Host ''
+    Write-Host 'Listo. Pasale esto a Claude:' -ForegroundColor Green
+    Write-Host ('  NOMBRE: ' + $env:COMPUTERNAME + '   USUARIO: ' + $env:USERNAME + '   IP: ' + ($ips -join ', '))
+    if (@($ips | Where-Object { $_ -match '^192\.168\.(1|110)\.' }).Count -eq 0) {
+      Write-Host 'OJO: esta PC no esta en la red de casa (192.168.1.x o 192.168.110.x): desde afuera DAEJAE no va a poder entrar.' -ForegroundColor Yellow
+    }
+  } catch {
+    Write-Host ''
+    Write-Host ('Algo fallo: ' + (Primera-Linea $_.Exception.Message)) -ForegroundColor Red
+    Write-Host 'Mandale a Claude lo que salio arriba.' -ForegroundColor Red
+  }
 }
