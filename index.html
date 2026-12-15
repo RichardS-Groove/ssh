@@ -6,7 +6,7 @@
 # Ningun paso puede quedar trabado: cada paso lento corre aparte, muestra los segundos y se corta solo.
 # Deja un registro en C:\ProgramData\ssh-instalador.log
 # Todo el texto es ASCII a proposito (con irm|iex los acentos se rompen en PowerShell 5.1).
-# Repo: https://github.com/RichardS-Groove/ssh   Version 1.3.0
+# Repo: https://github.com/RichardS-Groove/ssh   Version 1.3.1
 
 & {
   $ErrorActionPreference = 'Stop'
@@ -211,12 +211,90 @@
     return (Hay-Sshd)
   }
 
+  # sc.exe no se queda esperando (Start-Service si, para siempre, si el servicio se cuelga al arrancar).
+  function Arrancar-Sshd([int]$segundos) {
+    if ([string](Get-Service sshd).Status -eq 'Running') { return $true }
+    & sc.exe start sshd | Out-Null
+    for ($i = 0; $i -lt $segundos; $i++) {
+      if ([string](Get-Service sshd).Status -eq 'Running') { return $true }
+      Start-Sleep -Seconds 1
+    }
+    return $false
+  }
+
+  # Corre un programa y devuelve lo que dijo (salida y errores), sin que un error corte el script.
+  function Salida-De($exe, $argumentos) {
+    $o = Join-Path $env:TEMP ('ssh-salida-' + [guid]::NewGuid().ToString('N'))
+    try {
+      Start-Process -FilePath $exe -ArgumentList $argumentos -NoNewWindow -Wait -RedirectStandardOutput ($o + '.out') -RedirectStandardError ($o + '.err')
+      return ((@(Get-Content -LiteralPath ($o + '.out'), ($o + '.err') -ErrorAction SilentlyContinue) | Where-Object { $_.Trim() }) -join ' | ')
+    } catch { return ('no pude correrlo: ' + (Primera-Linea $_.Exception.Message)) }
+    finally { Remove-Item -Path ($o + '.*') -Force -ErrorAction SilentlyContinue }
+  }
+
+  # Arregla lo que suele dejar el servicio sin arrancar: el servicio apunta a un sshd.exe roto o que no existe
+  # (instalacion de Windows cortada a la mitad), falta sshd_config, faltan las llaves de la PC o tienen permisos abiertos.
+  function Reparar-Sshd {
+    $clave = 'HKLM:\SYSTEM\CurrentControlSet\Services\sshd'
+    $actual = [string](Get-ItemProperty -Path $clave).ImagePath
+    $exeActual = $actual.Trim().Trim('"')
+    if ($actual -match '^\s*"?([^"]+?\.exe)') { $exeActual = $matches[1] }
+    Write-Host ('     El servicio apunta a: ' + $exeActual)
+    # El de Program Files es el zip comprobado con su huella: si esta, se usa ese.
+    $exe = ''
+    foreach ($c in @((Join-Path $env:ProgramFiles 'OpenSSH\sshd.exe'), $exeActual, (Join-Path $env:windir 'System32\OpenSSH\sshd.exe'))) {
+      if ($c -and (Test-Path -LiteralPath $c)) { $exe = $c; break }
+    }
+    if (-not $exe) { Fallar 'No hay ningun sshd.exe en esta PC.' }
+    if ($exe -ne $exeActual) {
+      Write-Host ('     Lo cambio a: ' + $exe) -ForegroundColor Yellow
+      Set-ItemProperty -Path $clave -Name ImagePath -Value ('"' + $exe + '"')
+      & sc.exe privs sshd 'SeAssignPrimaryTokenPrivilege/SeTcbPrivilege/SeBackupPrivilege/SeRestorePrivilege/SeImpersonatePrivilege' | Out-Null
+    }
+    $dir = Split-Path -Parent $exe
+    $datos = Join-Path $env:ProgramData 'ssh'
+    if (-not (Test-Path $datos)) { New-Item -ItemType Directory -Path $datos -Force | Out-Null }
+    $cfg = Join-Path $datos 'sshd_config'
+    $def = Join-Path $dir 'sshd_config_default'
+    if ((-not (Test-Path $cfg)) -and (Test-Path $def)) { Copy-Item -LiteralPath $def -Destination $cfg; Write-Host '     Puse el sshd_config de fabrica.' }
+    if (@(Get-ChildItem $datos -Filter 'ssh_host_*_key' -ErrorAction SilentlyContinue).Count -eq 0) {
+      $null = Salida-De (Join-Path $dir 'ssh-keygen.exe') '-A'
+      Write-Host '     Cree las llaves de esta PC.'
+    }
+    # sshd no arranca si las llaves de la PC las puede leer cualquiera: solo SYSTEM y administradores.
+    foreach ($k in @(Get-ChildItem $datos -Filter 'ssh_host_*' -ErrorAction SilentlyContinue)) {
+      & icacls.exe $k.FullName /setowner '*S-1-5-32-544' | Out-Null
+      & icacls.exe $k.FullName /inheritance:r /grant '*S-1-5-18:F' /grant '*S-1-5-32-544:F' | Out-Null
+    }
+    $logs = Join-Path $datos 'logs'
+    if (-not (Test-Path $logs)) { New-Item -ItemType Directory -Path $logs -Force | Out-Null }
+    $prueba = Salida-De $exe '-t'
+    if ($prueba) { Write-Host ('     Prueba de sshd: ' + $prueba) -ForegroundColor Yellow } else { Write-Host '     Prueba de sshd: configuracion OK.' }
+    $otro = Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($otro) {
+      $proc = Get-Process -Id $otro.OwningProcess -ErrorAction SilentlyContinue
+      Write-Host ('     OJO: el puerto 22 ya lo usa ' + $proc.ProcessName + ' (' + $otro.OwningProcess + ').') -ForegroundColor Yellow
+    }
+  }
+
+  function Mostrar-Errores-Sshd {
+    $desde = (Get-Date).AddMinutes(-10)
+    $ev = @()
+    try { $ev += @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = $desde } -ErrorAction Stop | Where-Object { $_.Message -match 'sshd|OpenSSH' } | Select-Object -First 3) } catch {}
+    try { $ev += @(Get-WinEvent -LogName 'OpenSSH/Operational' -MaxEvents 3 -ErrorAction Stop | Where-Object { $_.TimeCreated -ge $desde }) } catch {}
+    foreach ($e in $ev) { Write-Host ('     Windows dice: ' + (Primera-Linea $e.Message)) -ForegroundColor Yellow }
+    try {
+      $cap = Get-WindowsPackage -Online -ErrorAction Stop | Where-Object { $_.PackageName -match 'OpenSSH-Server' -and $_.PackageState -match 'Pending' } | Select-Object -First 1
+      if ($cap) { Write-Host '     Windows tiene la instalacion de OpenSSH a medias: reinicio pendiente.' -ForegroundColor Yellow }
+    } catch {}
+  }
+
   $registro = Join-Path $env:ProgramData 'ssh-instalador.log'
   $grabando = $false
   try { Start-Transcript -Path $registro -Append | Out-Null; $grabando = $true } catch {}
 
   try {
-    Write-Host ('Instalador SSH 1.3.0 - ' + (Get-Date -Format 'yyyy-MM-dd HH:mm')) -ForegroundColor DarkGray
+    Write-Host ('Instalador SSH 1.3.1 - ' + (Get-Date -Format 'yyyy-MM-dd HH:mm')) -ForegroundColor DarkGray
 
     # --- 1/4 ---
     Write-Host '1/4  Instalando OpenSSH...' -ForegroundColor Cyan
@@ -239,16 +317,14 @@
     # --- 2/4 ---
     Write-Host '2/4  Prendiendo el servicio...' -ForegroundColor Cyan
     Set-Service -Name sshd -StartupType Automatic
-    if ((Get-Service sshd).Status -ne 'Running') {
-      # sc.exe no se queda esperando (Start-Service si, para siempre, si el servicio se cuelga al arrancar).
-      & sc.exe start sshd | Out-Null
-      $estado = ''
-      for ($i = 0; $i -lt 30; $i++) {
-        $estado = [string](Get-Service sshd).Status
-        if ($estado -eq 'Running') { break }
-        Start-Sleep -Seconds 1
+    if (-not (Arrancar-Sshd 20)) {
+      Write-Host '     No arranco. Busco la causa y la arreglo...' -ForegroundColor Yellow
+      Reparar-Sshd
+      if (-not (Arrancar-Sshd 20)) {
+        Mostrar-Errores-Sshd
+        Fallar 'El servicio sshd sigue sin arrancar. Si dice "reinicio pendiente", reinicia la PC y volve a correr la linea.'
       }
-      if ($estado -ne 'Running') { Fallar ('El servicio sshd no arranca (quedo en ' + $estado + '). Puede haber otro programa usando el puerto 22.') }
+      Write-Host '     Arreglado: ya arranco.' -ForegroundColor Green
     }
     $escucha = $false
     for ($i = 0; ($i -lt 10) -and (-not $escucha); $i++) {
