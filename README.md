@@ -49,12 +49,18 @@ Primero pegá esta línea y después la de arriba:
 
 | Paso | Qué hace |
 | --- | --- |
-| **1. Instala OpenSSH** | Primero usa el que trae Windows. Si no se puede, baja el zip oficial de Microsoft (el proyecto `PowerShell/Win32-OpenSSH`, en GitHub). `winget` queda como último intento, y no hace falta. |
+| **1. Instala OpenSSH** | Primero baja el zip oficial de Microsoft (el proyecto `PowerShell/Win32-OpenSSH`, en GitHub, versión fija) y comprueba su huella SHA256: tarda segundos. Si no se puede, usa el que trae Windows (puede tardar, tiene tope de 10 minutos). `winget` queda como último intento (tope de 5 minutos). |
 | **2. Prende el servicio** | Deja el servicio `sshd` en arranque automático y lo inicia. |
 | **3. Abre el firewall** | Abre el puerto 22 **solo para la red de casa**. Apaga la regla de Windows que lo deja abierto para todos. |
 | **4. Pone las llaves** | Agrega las llaves **públicas** autorizadas (DAEJAE y SERVER, desde la versión 1.2.0) en `administrators_authorized_keys`, con los permisos correctos. |
 
 Al final muestra un resumen con el **nombre de la PC**, el **usuario** y la **IP**. Si la PC no está en la red de casa, avisa.
+
+## Nunca se queda trabado
+
+Desde la versión 1.3.0, cada paso lento corre aparte, muestra los segundos que van y **se corta solo** si pasa su tope. Antes, la vía de Windows (`Get-WindowsCapability`) podía quedar colgada 30 minutos o más en «1/4 Instalando OpenSSH...» sin avisar nada.
+
+Todo lo que sale en pantalla queda guardado en `C:\ProgramData\ssh-instalador.log`.
 
 ## Se puede correr varias veces
 
@@ -75,4 +81,5 @@ Sí. Si algo ya estaba hecho, lo deja como está: no duplica el servicio, ni las
 | No puede bajar OpenSSH | Suele ser internet, un proxy o el antivirus que bloquea la descarga. Revisalo y corré la línea de nuevo. |
 | Avisa que la PC no está en la red de casa | Conectala a la red de casa. Desde otra red no va a poder entrar. |
 | El servicio `sshd` no arranca | Puede haber otro programa usando el puerto 22. |
+| Una corrida vieja quedó trabada | Cerrá esa ventana y corré la línea de nuevo: la versión nueva no depende de Windows Update. |
 | Cualquier otro error | Copiá lo que dice la pantalla y pasalo a quien mantiene esta herramienta. |

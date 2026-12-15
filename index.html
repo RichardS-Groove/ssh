@@ -1,10 +1,12 @@
 # Prepara esta PC para que DAEJAE y SERVER entren por SSH (solo dentro de la red de casa).
 # Uso, en PowerShell:   irm https://richards-groove.github.io/ssh | iex
-# Que hace: instala OpenSSH Server (con Windows; si no se puede, baja el de Microsoft/GitHub),
-# abre el puerto 22 SOLO para la red de casa y pone las llaves PUBLICAS de DAEJAE y SERVER. Ninguna clave privada pasa por aca.
-# No depende de winget. Sirve en Windows 10/11 y Windows Server (x64, x86, ARM64).
+# Que hace: instala OpenSSH Server (primero el zip oficial de Microsoft, rapido y comprobado con su huella SHA256;
+# si no se puede, el de Windows; ultimo intento winget), abre el puerto 22 SOLO para la red de casa
+# y pone las llaves PUBLICAS de DAEJAE y SERVER. Ninguna clave privada pasa por aca.
+# Ningun paso puede quedar trabado: cada paso lento corre aparte, muestra los segundos y se corta solo.
+# Deja un registro en C:\ProgramData\ssh-instalador.log
 # Todo el texto es ASCII a proposito (con irm|iex los acentos se rompen en PowerShell 5.1).
-# Repo: https://github.com/RichardS-Groove/ssh   Version 1.2.0
+# Repo: https://github.com/RichardS-Groove/ssh   Version 1.3.0
 
 & {
   $ErrorActionPreference = 'Stop'
@@ -16,17 +18,33 @@
   $redes  = @('192.168.1.0/24', '192.168.110.0/24')
   $enlace = 'https://richards-groove.github.io/ssh/'
 
+  # OpenSSH oficial de Microsoft, version fija y su huella (sale de la pagina de la version en GitHub).
+  $sshVersion = '10.4.0.0p1-Preview'
+  $sshZips = @{
+    'AMD64' = @('OpenSSH-Win64.zip', 'b67ff8becd203502190ec42ac7787c24c2cd3325ed7700485fe7a1c83d2a7957')
+    'x86'   = @('OpenSSH-Win32.zip', '4f7218ec8f1df9217ed17fbfaf16057d7d40559a04eeae710ce234feabbd618b')
+    'ARM64' = @('OpenSSH-ARM64.zip', 'd2b1928225479fec9e0c938f527fdb5ed676446cca1bbcc5af84aca1f272842e')
+  }
+
+  # Topes de tiempo (segundos) de cada paso lento.
+  $topeBajar   = 180
+  $topeWindows = 600
+  $topeWinget  = 300
+  $topeCorto   = 120
+
   # Windows PowerShell 5.1 viejo usa TLS 1.0/1.1 y GitHub lo rechaza.
   try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
   # Solo para esta ventana. Si una politica lo bloquea, se sigue igual.
   try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force } catch {}
+
+  $ps64 = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
   # --- Permiso de administrador (y PowerShell de 64 bits) ---
   $esAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
   $en32 = ([Environment]::Is64BitOperatingSystem) -and (-not [Environment]::Is64BitProcess)
   if ((-not $esAdmin) -or $en32) {
     if (-not $esAdmin) { Write-Host 'Hace falta permiso de administrador: acepta la ventana que aparece.' -ForegroundColor Yellow }
-    $ps = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $ps = $ps64
     if ($en32) { $ps = Join-Path $env:windir 'Sysnative\WindowsPowerShell\v1.0\powershell.exe' }
     $orden = '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm ' + $enlace + ' | iex'
     try {
@@ -42,7 +60,45 @@
   # --- Ayudas ---
   function Fallar($mensaje) { throw $mensaje }
 
-  function Primera-Linea($texto) { ([string]$texto -split "`r?`n" | Select-Object -First 1).Trim() }
+  function Primera-Linea($texto) { ([string]$texto -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1 | ForEach-Object { $_.Trim() }) }
+
+  function Entre-Comillas($texto) { "'" + ([string]$texto).Replace("'", "''") + "'" }
+
+  # Corre un pedazo de codigo en otro PowerShell, escondido, con tope de tiempo.
+  # Muestra los segundos que van, y si pasa el tope lo corta (con todo lo que haya abierto).
+  # Devuelve 'OK', 'TIEMPO' o 'ERROR <mensaje>'.
+  function Correr-Aparte($titulo, [string]$codigo, [int]$tope) {
+    $resultado = Join-Path $env:TEMP ('ssh-paso-' + [guid]::NewGuid().ToString('N') + '.txt')
+    $r = Entre-Comillas $resultado
+    $envoltura = "`$ErrorActionPreference = 'Stop'; `$ProgressPreference = 'SilentlyContinue'; " +
+      "try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}; " +
+      "try { " + $codigo + "`n Set-Content -LiteralPath " + $r + " -Value 'OK' } " +
+      "catch { Set-Content -LiteralPath " + $r + " -Value ('ERROR ' + `$_.Exception.Message) }"
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = $ps64
+    $info.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($envoltura))
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $p = [Diagnostics.Process]::Start($info)
+    $inicio = Get-Date
+    $cortado = $false
+    while (-not $p.WaitForExit(5000)) {
+      $s = [int]((Get-Date) - $inicio).TotalSeconds
+      if ($s -ge $tope) {
+        try { & taskkill.exe /PID $p.Id /T /F | Out-Null } catch {}
+        try { if (-not $p.HasExited) { $p.Kill() } } catch {}
+        $cortado = $true
+        break
+      }
+      Write-Host ("`r     " + $titulo + ': ' + $s + ' s (se corta solo a los ' + $tope + ' s)   ') -NoNewline
+    }
+    Write-Host ("`r" + (' ' * 78) + "`r") -NoNewline
+    $salida = 'ERROR termino sin decir nada'
+    if ($cortado) { $salida = 'TIEMPO' }
+    elseif (Test-Path -LiteralPath $resultado) { $salida = Primera-Linea (Get-Content -LiteralPath $resultado -Raw) }
+    Remove-Item -LiteralPath $resultado -Force -ErrorAction SilentlyContinue
+    return $salida
+  }
 
   function Actualizar-Path {
     $m = [Environment]::GetEnvironmentVariable('Path', 'Machine')
@@ -66,63 +122,45 @@
 
   function Hay-Sshd { return [bool](Get-Service -Name sshd -ErrorAction SilentlyContinue) }
 
-  # Via 1: el OpenSSH que trae Windows (10 1809 en adelante, Server 2019 en adelante).
-  function Instalar-ConWindows {
-    try {
-      $cap = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
-      if (-not $cap) { Write-Host '     Este Windows no trae OpenSSH propio. Pruebo otra via.'; return $false }
-      if ($cap.State -ne 'Installed') {
-        $trabajo = Start-Job -ScriptBlock { param($nombre) Add-WindowsCapability -Online -Name $nombre -ErrorAction Stop | Out-Null } -ArgumentList $cap.Name
-        if (-not (Wait-Job $trabajo -Timeout 300)) {
-          Stop-Job $trabajo; Remove-Job $trabajo -Force
-          Write-Host '     Windows tardo demasiado. Pruebo otra via.'
-          return $false
-        }
-        try { Receive-Job $trabajo -ErrorAction Stop | Out-Null } finally { Remove-Job $trabajo -Force }
-      }
-      return (Hay-Sshd)
-    } catch {
-      Write-Host ('     Windows no pudo instalarlo (' + (Primera-Linea $_.Exception.Message) + '). Pruebo otra via.')
-      return $false
-    }
-  }
-
-  # Via 2: el zip oficial de Microsoft (PowerShell/Win32-OpenSSH en GitHub). No usa winget ni Windows Update.
+  # Via 1: el zip oficial de Microsoft (PowerShell/Win32-OpenSSH en GitHub). Unos 6 MB: tarda segundos.
+  # No usa winget ni Windows Update. Se comprueba la huella SHA256 antes de usarlo.
   function Instalar-ConZip {
     $arq = $env:PROCESSOR_ARCHITEW6432
     if (-not $arq) { $arq = $env:PROCESSOR_ARCHITECTURE }
-    switch ($arq) {
-      'ARM64' { $nombre = 'OpenSSH-ARM64.zip' }
-      'AMD64' { $nombre = 'OpenSSH-Win64.zip' }
-      'x86'   { $nombre = 'OpenSSH-Win32.zip' }
-      default { Fallar ('No conozco este tipo de procesador: ' + $arq) }
-    }
+    if (-not $sshZips.ContainsKey($arq)) { Fallar ('No conozco este tipo de procesador: ' + $arq) }
+    $nombre = $sshZips[$arq][0]
+    $huella = $sshZips[$arq][1]
     $destino = Join-Path $env:ProgramFiles 'OpenSSH'
     $temporal = Join-Path $env:TEMP ('openssh-' + [guid]::NewGuid().ToString('N'))
     try {
       if (-not (Test-Path (Join-Path $destino 'sshd.exe'))) {
         New-Item -ItemType Directory -Path $temporal -Force | Out-Null
         $zip = Join-Path $temporal $nombre
-        $url = 'https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/' + $nombre
-        try { [Net.WebRequest]::DefaultWebProxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials } catch {}
+        $url = 'https://github.com/PowerShell/Win32-OpenSSH/releases/download/' + $sshVersion + '/' + $nombre
         $bajo = $false
         $ultimo = ''
         for ($i = 1; ($i -le 3) -and (-not $bajo); $i++) {
-          try {
-            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-            $bajo = (Test-Path $zip) -and ((Get-Item $zip).Length -gt 1000000)
-          } catch {
-            $ultimo = Primera-Linea $_.Exception.Message
-            if ($i -lt 3) { Start-Sleep -Seconds 3 }
+          Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+          $codigo = "try { [Net.WebRequest]::DefaultWebProxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials } catch {}; " +
+            "Invoke-WebRequest -Uri " + (Entre-Comillas $url) + " -OutFile " + (Entre-Comillas $zip) + " -UseBasicParsing -TimeoutSec 60"
+          $res = Correr-Aparte ('Bajando OpenSSH (intento ' + $i + ' de 3)') $codigo $topeBajar
+          if ($res -eq 'OK') {
+            $real = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
+            if ($real -eq $huella) { $bajo = $true } else { $ultimo = 'el archivo bajado no coincide con la huella oficial' }
+          } elseif ($res -eq 'TIEMPO') {
+            $ultimo = 'tardo mas de ' + $topeBajar + ' s'
+          } else {
+            $ultimo = $res -replace '^ERROR\s*', ''
           }
+          if ((-not $bajo) -and ($i -lt 3)) { Write-Host ('     No salio (' + $ultimo + '). Pruebo de nuevo...'); Start-Sleep -Seconds 3 }
         }
-        if (-not $bajo) { Fallar ('No pude bajar OpenSSH de GitHub (' + $ultimo + '). Revisa internet, el proxy o el antivirus, y volve a correr la linea.') }
+        if (-not $bajo) { Fallar ('No pude bajar OpenSSH de GitHub (' + $ultimo + ').') }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $descomprimido = Join-Path $temporal 'x'
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $descomprimido)
         $carpeta = Get-ChildItem $descomprimido -Directory | Select-Object -First 1
         if ((-not $carpeta) -or (-not (Test-Path (Join-Path $carpeta.FullName 'sshd.exe')))) {
-          Fallar 'El zip bajo incompleto: puede que el antivirus (Defender) borro archivos. Revisa la proteccion y volve a correr la linea.'
+          Fallar 'El zip quedo incompleto: puede que el antivirus (Defender) borro archivos.'
         }
         if (-not (Test-Path $destino)) { New-Item -ItemType Directory -Path $destino -Force | Out-Null }
         Copy-Item -Path (Join-Path $carpeta.FullName '*') -Destination $destino -Recurse -Force
@@ -131,12 +169,8 @@
       Agregar-PathMaquina $destino
       if (-not (Hay-Sshd)) {
         $instalador = Join-Path $destino 'install-sshd.ps1'
-        $bien = $false
-        try {
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $instalador | Out-Null
-        } catch {}
-        $bien = Hay-Sshd
-        if (-not $bien) {
+        if (Test-Path $instalador) { $null = Correr-Aparte 'Registrando el servicio' ('& ' + (Entre-Comillas $instalador) + ' | Out-Null') $topeCorto }
+        if (-not (Hay-Sshd)) {
           # Plan B: registrar el servicio a mano (lo mismo que hace install-sshd.ps1).
           New-Service -Name sshd -BinaryPathName ('"' + (Join-Path $destino 'sshd.exe') + '"') -DisplayName 'OpenSSH SSH Server' -StartupType Automatic | Out-Null
           & sc.exe privs sshd 'SeAssignPrimaryTokenPrivilege/SeTcbPrivilege/SeBackupPrivilege/SeRestorePrivilege/SeImpersonatePrivilege' | Out-Null
@@ -146,9 +180,9 @@
       $datos = Join-Path $env:ProgramData 'ssh'
       if (-not (Test-Path $datos)) { New-Item -ItemType Directory -Path $datos -Force | Out-Null }
       if (@(Get-ChildItem $datos -Filter 'ssh_host_*_key' -ErrorAction SilentlyContinue).Count -eq 0) {
-        & (Join-Path $destino 'ssh-keygen.exe') -A | Out-Null
+        $null = Correr-Aparte 'Creando las llaves de esta PC' ('& ' + (Entre-Comillas (Join-Path $destino 'ssh-keygen.exe')) + ' -A | Out-Null') $topeCorto
         $arreglo = Join-Path $destino 'FixHostFilePermissions.ps1'
-        if (Test-Path $arreglo) { try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $arreglo -Confirm:$false | Out-Null } catch {} }
+        if (Test-Path $arreglo) { $null = Correr-Aparte 'Ajustando permisos' ('& ' + (Entre-Comillas $arreglo) + ' -Confirm:$false | Out-Null') $topeCorto }
       }
       return (Hay-Sshd)
     } finally {
@@ -156,29 +190,48 @@
     }
   }
 
-  # Via 3 (ultimo intento, opcional): winget, si existe.
-  function Instalar-ConWinget {
-    try {
-      if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { return $false }
-      winget install --id Microsoft.OpenSSH.Preview -e --accept-source-agreements --accept-package-agreements | Out-Null
-      return (Hay-Sshd)
-    } catch { return $false }
+  # Via 2: el OpenSSH que trae Windows. Puede tardar mucho (lo baja de Windows Update) o quedar
+  # colgado (Windows Update ocupado, WSUS de empresa, reinicio pendiente): por eso corre aparte y con tope.
+  function Instalar-ConWindows {
+    $codigo = "`$cap = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1; " +
+      "if (-not `$cap) { throw 'este Windows no trae OpenSSH propio' }; " +
+      "if (`$cap.State -ne 'Installed') { Add-WindowsCapability -Online -Name `$cap.Name | Out-Null }"
+    $res = Correr-Aparte 'Instalando con Windows (puede tardar)' $codigo $topeWindows
+    if ($res -eq 'TIEMPO') { Write-Host ('     Windows tardo mas de ' + [int]($topeWindows / 60) + ' minutos. Lo corto y pruebo otra via.') -ForegroundColor Yellow; return $false }
+    if ($res -ne 'OK') { Write-Host ('     Windows no pudo (' + ($res -replace '^ERROR\s*', '') + '). Pruebo otra via.') -ForegroundColor Yellow; return $false }
+    return (Hay-Sshd)
   }
 
+  # Via 3 (ultimo intento): winget, si existe.
+  function Instalar-ConWinget {
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { return $false }
+    $codigo = "winget install --id Microsoft.OpenSSH.Preview -e --source winget --silent --disable-interactivity --accept-source-agreements --accept-package-agreements | Out-Null"
+    $res = Correr-Aparte 'Instalando con winget' $codigo $topeWinget
+    if ($res -eq 'TIEMPO') { Write-Host '     winget tardo demasiado. Lo corto.' -ForegroundColor Yellow }
+    return (Hay-Sshd)
+  }
+
+  $registro = Join-Path $env:ProgramData 'ssh-instalador.log'
+  $grabando = $false
+  try { Start-Transcript -Path $registro -Append | Out-Null; $grabando = $true } catch {}
+
   try {
+    Write-Host ('Instalador SSH 1.3.0 - ' + (Get-Date -Format 'yyyy-MM-dd HH:mm')) -ForegroundColor DarkGray
+
     # --- 1/4 ---
     Write-Host '1/4  Instalando OpenSSH...' -ForegroundColor Cyan
     if (Hay-Sshd) {
       Write-Host '     Ya estaba instalado.'
     } else {
-      if (-not (Instalar-ConWindows)) {
-        try { $listo = Instalar-ConZip } catch {
-          Write-Host ('     ' + (Primera-Linea $_.Exception.Message)) -ForegroundColor Yellow
-          $listo = $false
-        }
-        if (-not $listo) { $listo = Instalar-ConWinget }
-        if (-not $listo) { Fallar 'No se pudo instalar OpenSSH por ninguna via.' }
+      $listo = $false
+      Write-Host '     Via 1: zip oficial de Microsoft (unos segundos).'
+      try { $listo = Instalar-ConZip } catch {
+        Write-Host ('     ' + (Primera-Linea $_.Exception.Message) + ' Pruebo otra via.') -ForegroundColor Yellow
+        $listo = $false
       }
+      if (-not $listo) { Write-Host '     Via 2: el OpenSSH de Windows.'; $listo = Instalar-ConWindows }
+      if (-not $listo) { Write-Host '     Via 3: winget.'; $listo = Instalar-ConWinget }
+      if (-not $listo) { Fallar 'No se pudo instalar OpenSSH por ninguna via. Revisa internet, el proxy o el antivirus, y volve a correr la linea.' }
       Actualizar-Path
       Write-Host '     Instalado.'
     }
@@ -187,7 +240,15 @@
     Write-Host '2/4  Prendiendo el servicio...' -ForegroundColor Cyan
     Set-Service -Name sshd -StartupType Automatic
     if ((Get-Service sshd).Status -ne 'Running') {
-      try { Start-Service sshd } catch { Fallar ('El servicio sshd no arranca: ' + (Primera-Linea $_.Exception.Message)) }
+      # sc.exe no se queda esperando (Start-Service si, para siempre, si el servicio se cuelga al arrancar).
+      & sc.exe start sshd | Out-Null
+      $estado = ''
+      for ($i = 0; $i -lt 30; $i++) {
+        $estado = [string](Get-Service sshd).Status
+        if ($estado -eq 'Running') { break }
+        Start-Sleep -Seconds 1
+      }
+      if ($estado -ne 'Running') { Fallar ('El servicio sshd no arranca (quedo en ' + $estado + '). Puede haber otro programa usando el puerto 22.') }
     }
     $escucha = $false
     for ($i = 0; ($i -lt 10) -and (-not $escucha); $i++) {
@@ -259,6 +320,8 @@
   } catch {
     Write-Host ''
     Write-Host ('Algo fallo: ' + (Primera-Linea $_.Exception.Message)) -ForegroundColor Red
-    Write-Host 'Mandale a Claude lo que salio arriba.' -ForegroundColor Red
+    Write-Host ('Mandale a Claude lo que salio arriba (queda guardado en ' + $registro + ').') -ForegroundColor Red
+  } finally {
+    if ($grabando) { try { Stop-Transcript | Out-Null } catch {} }
   }
 }
